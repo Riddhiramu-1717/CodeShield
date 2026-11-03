@@ -1,24 +1,92 @@
+import ast
+
+
+def get_call_name(node):
+    if isinstance(node.func, ast.Name):
+        return node.func.id
+
+    if isinstance(node.func, ast.Attribute):
+        parts = []
+        current = node.func
+
+        while isinstance(current, ast.Attribute):
+            parts.append(current.attr)
+            current = current.value
+
+        if isinstance(current, ast.Name):
+            parts.append(current.id)
+            return ".".join(reversed(parts))
+
+    return ""
+
+
+def source_code(code, node):
+    try:
+        return ast.get_source_segment(code, node) or ""
+    except Exception:
+        return ""
+
+
 def detect_sql_injection(code):
-    sql_keywords = ["SELECT", "INSERT", "UPDATE", "DELETE"]
+    findings = []
 
-    has_sql = False
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return findings
 
-    for keyword in sql_keywords:
-        if keyword in code:
-            has_sql = True
+    input_variables = set()
+    assigned_queries = {}
 
-    if "input(" in code and has_sql and "execute(" in code:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            if isinstance(node.value, ast.Call) and get_call_name(node.value) == "input":
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        input_variables.add(target.id)
 
-        lines = code.splitlines()
-        clean_code = code.replace(" ", "")
+            if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                assigned_queries[node.targets[0].id] = node.value
 
-        for line in lines:
-            clean_line = line.replace(" ", "")
+    def expr_has_input(expr):
+        if expr is None:
+            return False
+        names = {
+            n.id for n in ast.walk(expr) if isinstance(n, ast.Name)
+        }
+        return bool(names.intersection(input_variables))
 
-            if "=input(" in clean_line:
-                variable_name = clean_line.split("=")[0].strip()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
 
-                if "+" + variable_name in clean_code:
-                    return True
+        if get_call_name(node) not in {"cursor.execute", "execute", "connection.execute"}:
+            continue
 
-    return False
+        if not node.args:
+            continue
+
+        query = node.args[0]
+        if isinstance(query, ast.Name) and query.id in assigned_queries:
+            query = assigned_queries[query.id]
+
+        if isinstance(query, ast.BinOp) and isinstance(query.op, ast.Add) and expr_has_input(query):
+            findings.append({
+                "type": "SQL Injection",
+                "severity": "HIGH",
+                "line": node.lineno,
+                "cwe": "CWE-89",
+                "message": "User input is concatenated into a SQL query.",
+                "source": source_code(code, node),
+            })
+        elif isinstance(query, ast.JoinedStr) and expr_has_input(query):
+            findings.append({
+                "type": "SQL Injection",
+                "severity": "HIGH",
+                "line": node.lineno,
+                "cwe": "CWE-89",
+                "message": "User input is interpolated into a SQL query.",
+                "source": source_code(code, node),
+            })
+
+    return findings
